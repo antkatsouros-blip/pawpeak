@@ -9,7 +9,7 @@ DB=ROOT/'community.sqlite3'
 OWNER=os.environ.get('PAW_OWNER_PASSWORD')
 if not OWNER: raise SystemExit('Set PAW_OWNER_PASSWORD before starting.')
 SECURE=os.environ.get('PAW_HTTPS')=='1'
-MAX_PHOTO=10*1024*1024
+MAX_PHOTO=5*1024*1024
 def save_photo(c, value):
  if not value: return ''
  m=re.fullmatch(r'data:image/(jpeg|png|webp|gif);base64,([A-Za-z0-9+/=]+)',value)
@@ -49,7 +49,9 @@ def archive(c,k,item,reason):
 def expire(c):
  posts=load(c,'posts'); keep=[]
  for p in posts:
+  if p.get('type')=='Lost' and not p.get('createdAt'): p['createdAt']=time.time(); put(c,'posts',posts)
   if p.get('foundAt') and time.time()>=p['foundAt']+10800: archive(c,'posts',p,'Found for 3 hours')
+  elif p.get('type')=='Lost' and time.time()>=p.get('createdAt',time.time())+30*86400: archive(c,'posts',p,'Lost report expired after 30 days')
   else: keep.append(p)
  if len(keep)!=len(posts): put(c,'posts',keep)
 def sweep():
@@ -73,7 +75,7 @@ class H(BaseHTTPRequestHandler):
   expire(c)
   u=c.execute('SELECT id,email,name,city,joined,premium FROM users WHERE id=?',(uid,)).fetchone();owner=uid=='owner';posts=json.loads(c.execute("SELECT v FROM state WHERE k='posts'").fetchone()[0]);chat=json.loads(c.execute("SELECT v FROM state WHERE k='chat'").fetchone()[0]);
   for p in posts:p['likes']=[uid] * int(uid in p['likes']) + ['other']*(len(p['likes'])-int(uid in p['likes']))
-  return {'session':uid,'user':dict(u) if u else None,'owner':owner,'posts':posts,'chat':[m for m in chat if room_access(c,uid,m.get('room','general'))], 'profile':profile(c,uid) if uid else {}, 'rooms':room_list(c,uid),'users':[dict(r,pets=[{k:p.get(k,'') for k in ('id','name','species','photo')} for p in profile(c,r['id'])['pets']]) for r in c.execute('SELECT id,email,name,city,joined,premium FROM users')] if owner else [],'bin':load(c,'bin') if owner else [],'logs':[dict(r) for r in c.execute('SELECT * FROM logs ORDER BY rowid DESC LIMIT 100')] if owner else []}
+  return {'checkout':{k:v for k in ('PREMIUM','FOREST','SAND','MIDNIGHT','ROSE') if (v:=os.getenv('PAW_CHECKOUT_'+k,'' )).startswith('https://buy.stripe.com/')},'session':uid,'user':dict(u) if u else None,'owner':owner,'posts':posts,'chat':[m for m in chat if room_access(c,uid,m.get('room','general'))], 'profile':profile(c,uid) if uid else {}, 'rooms':room_list(c,uid),'users':[dict(r,pets=[{k:p.get(k,'') for k in ('id','name','species','photo')} for p in profile(c,r['id'])['pets']]) for r in c.execute('SELECT id,email,name,city,joined,premium FROM users')] if owner else [],'bin':load(c,'bin') if owner else [],'logs':[dict(r) for r in c.execute('SELECT * FROM logs ORDER BY rowid DESC LIMIT 100')] if owner else []}
  def do_GET(self):
   if self.path=='/api/state':
    with db() as c:
@@ -122,6 +124,8 @@ class H(BaseHTTPRequestHandler):
      k='chat' if a in ('chat','deleteChat') else 'posts';items=json.loads(c.execute('SELECT v FROM state WHERE k=?',(k,)).fetchone()[0]);u=c.execute('SELECT name FROM users WHERE id=?',(uid,)).fetchone();name='Paw Peak · Owner' if uid=='owner' else u[0]
      if a=='setPremium':
       target=str(d.get('id',''));assert isinstance(d.get('enabled'),bool) and c.execute('SELECT 1 FROM users WHERE id=?',(target,)).fetchone();c.execute('UPDATE users SET premium=? WHERE id=?',(int(d['enabled']),target))
+     elif a=='appearance':
+      v=profile(c,uid);assert d.get('colour') in ('forest','navy','plum','charcoal') and d.get('font') in ('system','serif','rounded');v['appearance']={'colour':d['colour'],'font':d['font']};setprofile(c,uid,v)
      elif a=='notifications':
       v=profile(c,uid);v['notifications']={key:bool(d.get(key)) for key in ('lost','adopt','chat','care','community')};setprofile(c,uid,v)
      elif a=='petStatus':
@@ -162,7 +166,7 @@ class H(BaseHTTPRequestHandler):
       elif a=='leaveRoom':c.execute('DELETE FROM memberships WHERE uid=? AND room=?',(uid,rid))
       else:c.execute('UPDATE memberships SET muted=? WHERE uid=? AND room=?',(int(bool(d.get('muted'))),uid,rid))
      elif a=='publish':
-      assert d.get('type') in ['Lost','Found','Adopt me','Sale','Community'];item={k:str(d.get(k,'')) for k in ['type','title','location','description','photo']};assert 0<len(item['title'])<=100 and 0<len(item['location'])<=200 and 0<len(item['description'])<=3000;item.update({k:str(d.get(k,''))[:200] for k in ('species','age','breed','sex','seen','contact','temperament','fee')});item['photo']=save_photo(c,item['photo']);items.insert(0,dict(item,id=secrets.token_hex(12),author=name,authorId=uid,likes=[],comments=[]))
+      assert d.get('type') in ['Lost','Found','Adopt me','Sale','Community'];item={k:str(d.get(k,'')) for k in ['type','title','location','description','photo']};assert 0<len(item['title'])<=100 and 0<len(item['location'])<=200 and 0<len(item['description'])<=3000;item.update({k:str(d.get(k,''))[:200] for k in ('species','age','breed','sex','seen','contact','temperament','fee')});item['photo']=save_photo(c,item['photo']);items.insert(0,dict(item,id=secrets.token_hex(12),author=name,authorId=uid,createdAt=time.time(),likes=[],comments=[]))
      elif a=='chat':
       rid=str(d.get('room','general'));assert c.execute('SELECT 1 FROM rooms WHERE id=?',(rid,)).fetchone() and room_access(c,uid,rid);msg=str(d.get('message','')).strip();photo=save_photo(c,str(d.get('photo','')));assert len(msg)<=1000 and (msg or photo);items.append(dict(id=secrets.token_hex(12),name=name,authorId=uid,text=msg,time=stamp(),photo=photo,room=rid))
      elif a in ['remove','deleteChat']:
@@ -184,7 +188,7 @@ class H(BaseHTTPRequestHandler):
       if a=='restore':
        if kind=='account':return self.reply({'error':'Deleted accounts cannot be restored'},400)
        if kind in ('posts','chat'):
-        obj.pop('foundAt',None);dest=items if kind==k else load(c,kind);dest.append(obj)
+        obj.pop('foundAt',None);obj['createdAt']=time.time();dest=items if kind==k else load(c,kind);dest.append(obj)
         if kind!=k:put(c,kind,dest)
        elif kind=='comment':
         parent=next((x for x in items if x['id']==obj['postId']),None);assert parent;parent['comments'].append(obj['comment'])
