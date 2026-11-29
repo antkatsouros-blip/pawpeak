@@ -73,14 +73,14 @@ class H(BaseHTTPRequestHandler):
   expire(c)
   u=c.execute('SELECT id,email,name,city,joined,premium FROM users WHERE id=?',(uid,)).fetchone();owner=uid=='owner';posts=json.loads(c.execute("SELECT v FROM state WHERE k='posts'").fetchone()[0]);chat=json.loads(c.execute("SELECT v FROM state WHERE k='chat'").fetchone()[0]);
   for p in posts:p['likes']=[uid] * int(uid in p['likes']) + ['other']*(len(p['likes'])-int(uid in p['likes']))
-  return {'session':uid,'user':dict(u) if u else None,'owner':owner,'posts':posts,'chat':[m for m in chat if room_access(c,uid,m.get('room','general'))], 'profile':profile(c,uid) if uid else {}, 'rooms':room_list(c,uid),'users':[dict(r) for r in c.execute('SELECT id,email,name,city,joined,premium FROM users')] if owner else [],'bin':load(c,'bin') if owner else [],'logs':[dict(r) for r in c.execute('SELECT * FROM logs ORDER BY rowid DESC LIMIT 100')] if owner else []}
+  return {'session':uid,'user':dict(u) if u else None,'owner':owner,'posts':posts,'chat':[m for m in chat if room_access(c,uid,m.get('room','general'))], 'profile':profile(c,uid) if uid else {}, 'rooms':room_list(c,uid),'users':[dict(r,pets=[{k:p.get(k,'') for k in ('id','name','species','photo')} for p in profile(c,r['id'])['pets']]) for r in c.execute('SELECT id,email,name,city,joined,premium FROM users')] if owner else [],'bin':load(c,'bin') if owner else [],'logs':[dict(r) for r in c.execute('SELECT * FROM logs ORDER BY rowid DESC LIMIT 100')] if owner else []}
  def do_GET(self):
   if self.path=='/api/state':
    with db() as c:
     c.execute('BEGIN IMMEDIATE');self.reply(self.state(c,self.uid(c)))
   elif re.fullmatch(r'/media/[0-9a-f]{32}',self.path):
    with db() as c:
-    c.execute('BEGIN IMMEDIATE');expire(c); uid=self.uid(c); visible=any(x.get('photo')==self.path for x in load(c,'posts')) or any(x.get('photo')==self.path and room_access(c,uid,x.get('room','general')) for x in load(c,'chat')) or (bool(uid) and any(x.get('photo')==self.path for x in profile(c,uid)['pets'])); row=c.execute('SELECT mime,data FROM photos WHERE id=?',(self.path[7:],)).fetchone() if visible or (uid=='owner' and any(b['item'].get('photo')==self.path for b in load(c,'bin'))) else None
+    c.execute('BEGIN IMMEDIATE');expire(c); uid=self.uid(c); visible=any(x.get('photo')==self.path for x in load(c,'posts')) or any(x.get('photo')==self.path and room_access(c,uid,x.get('room','general')) for x in load(c,'chat')) or (bool(uid) and any(x.get('photo')==self.path for x in profile(c,uid)['pets'])); row=c.execute('SELECT mime,data FROM photos WHERE id=?',(self.path[7:],)).fetchone() if visible or (uid=='owner' and (any(b['item'].get('photo')==self.path for b in load(c,'bin')) or any(p.get('photo')==self.path for r in c.execute('SELECT id FROM users') for p in profile(c,r['id'])['pets']))) else None
    if not row:return self.reply({'error':'Not found'},404)
    self.send_response(200);self.send_header('Content-Type',row[0]);self.send_header('Content-Length',str(len(row[1])));self.send_header('X-Content-Type-Options','nosniff');self.send_header('Cache-Control','no-store');self.end_headers();self.wfile.write(row[1])
   elif self.path=='/':
@@ -115,12 +115,16 @@ class H(BaseHTTPRequestHandler):
     elif a=='logout':
      log('Logged out');c.execute('DELETE FROM sessions WHERE token=?',(hashlib.sha256(self.token().encode()).hexdigest(),));uid='';cookie=''
     elif a=='view':
-     if d.get('page') in ['home','map','chat','premium','owner']:log('Viewed '+d['page'])
+     if d.get('page') in ['home','map','chat','premium','owner','lost','adopt','profile','notifications']:log('Viewed '+d['page'])
     else:
      if not uid:return self.reply({'error':'Sign in first'},401)
-     if a in ('remove','deleteChat','deleteComment','deleteUser','purge','restore') and uid!='owner':return self.reply({'error':'Owner access required'},403)
+     if a in ('remove','deleteChat','deleteComment','deleteUser','purge','restore','setPremium') and uid!='owner':return self.reply({'error':'Owner access required'},403)
      k='chat' if a in ('chat','deleteChat') else 'posts';items=json.loads(c.execute('SELECT v FROM state WHERE k=?',(k,)).fetchone()[0]);u=c.execute('SELECT name FROM users WHERE id=?',(uid,)).fetchone();name='Paw Peak · Owner' if uid=='owner' else u[0]
-     if a=='petStatus':
+     if a=='setPremium':
+      target=str(d.get('id',''));assert isinstance(d.get('enabled'),bool) and c.execute('SELECT 1 FROM users WHERE id=?',(target,)).fetchone();c.execute('UPDATE users SET premium=? WHERE id=?',(int(d['enabled']),target))
+     elif a=='notifications':
+      v=profile(c,uid);v['notifications']={key:bool(d.get(key)) for key in ('lost','adopt','chat','care','community')};setprofile(c,uid,v)
+     elif a=='petStatus':
       v=profile(c,uid);assert d.get('status') in ('yes','no','want');v['petStatus']=d['status'];setprofile(c,uid,v)
      elif a in ('saveCare','completeCare','deleteCare'):
       if uid!='owner' and not c.execute('SELECT premium FROM users WHERE id=?',(uid,)).fetchone()[0]:return self.reply({'error':'Premium required'},403)
@@ -158,7 +162,7 @@ class H(BaseHTTPRequestHandler):
       elif a=='leaveRoom':c.execute('DELETE FROM memberships WHERE uid=? AND room=?',(uid,rid))
       else:c.execute('UPDATE memberships SET muted=? WHERE uid=? AND room=?',(int(bool(d.get('muted'))),uid,rid))
      elif a=='publish':
-      assert d.get('type') in ['Lost','Found','Adopt me','Sale','Community'];item={k:str(d.get(k,'')) for k in ['type','title','location','description','photo']};assert 0<len(item['title'])<=100 and 0<len(item['location'])<=200 and 0<len(item['description'])<=3000;item['photo']=save_photo(c,item['photo']);items.insert(0,dict(item,id=secrets.token_hex(12),author=name,authorId=uid,likes=[],comments=[]))
+      assert d.get('type') in ['Lost','Found','Adopt me','Sale','Community'];item={k:str(d.get(k,'')) for k in ['type','title','location','description','photo']};assert 0<len(item['title'])<=100 and 0<len(item['location'])<=200 and 0<len(item['description'])<=3000;item.update({k:str(d.get(k,''))[:200] for k in ('species','age','breed','sex','seen','contact','temperament','fee')});item['photo']=save_photo(c,item['photo']);items.insert(0,dict(item,id=secrets.token_hex(12),author=name,authorId=uid,likes=[],comments=[]))
      elif a=='chat':
       rid=str(d.get('room','general'));assert c.execute('SELECT 1 FROM rooms WHERE id=?',(rid,)).fetchone() and room_access(c,uid,rid);msg=str(d.get('message','')).strip();photo=save_photo(c,str(d.get('photo','')));assert len(msg)<=1000 and (msg or photo);items.append(dict(id=secrets.token_hex(12),name=name,authorId=uid,text=msg,time=stamp(),photo=photo,room=rid))
      elif a in ['remove','deleteChat']:
@@ -194,7 +198,7 @@ class H(BaseHTTPRequestHandler):
       else:
        msg=str(d.get('comment','')).strip();assert 0<len(msg)<=500;item['comments'].append(dict(name=name,text=msg))
      elif a=='premium':
-      c.execute('UPDATE users SET premium=1 WHERE id=?',(uid,))
+      return self.reply({'error':'Premium access is granted by the owner.'},403)
      else:return self.reply({'error':'Unknown action'},404)
      c.execute('UPDATE state SET v=? WHERE k=?',(json.dumps(items),k));log(a)
     result=self.state(c,uid);c.commit();self.reply(result,cookie=cookie)
