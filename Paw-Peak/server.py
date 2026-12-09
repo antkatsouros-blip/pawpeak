@@ -362,4 +362,103 @@ class H(BaseHTTPRequestHandler):
       if a=='saveCare':
        pid=str(d.get('pet',''));assert any(x['id']==pid for x in v['pets']);title=str(d.get('title','')).strip();assert 0<len(title)<=120 and len(tasks)<500
        due=datetime.fromisoformat(str(d.get('due','')));assert due.tzinfo is None
-       category=d.get('category');assert category in ('Vet','Medication','Vaccination','Feeding','Exercise','Grooming','Parasit
+       category=d.get('category');assert category in ('Vet','Medication','Vaccination','Feeding','Exercise','Grooming','Parasite prevention','Other')
+       repeat=int(d.get('repeat',0));assert repeat in (0,1,7,30)
+       tasks.append(dict(id=secrets.token_hex(12),pet=pid,title=title,due=due.isoformat(timespec='minutes'),category=category,repeat=repeat,done=False,notes=str(d.get('notes',''))[:1000]))
+      elif a=='deleteCare':
+       assert task;tasks.remove(task)
+      else:
+       assert task and not task['done'];task['done']=True;task['completedAt']=stamp()
+       if task['repeat']:
+        assert len(tasks)<500;tasks.append(dict(task,id=secrets.token_hex(12),due=(datetime.fromisoformat(task['due'])+timedelta(days=task['repeat'])).isoformat(timespec='minutes'),done=False,completedAt=''))
+      setprofile(c,uid,v)
+     elif a in ('savePet','deletePet'):
+      v=profile(c,uid);pets=v['pets'];pid=str(d.get('id',''));old=next((x for x in pets if x['id']==pid),None);entitled=uid in ('owner','publisher') or bool(c.execute('SELECT premium FROM users WHERE id=?',(uid,)).fetchone()[0]);
+      if a=='deletePet':
+       c.execute('DELETE FROM passport_docs WHERE uid=? AND pet=?',(uid,pid))
+       assert old;v['pets']=[x for x in pets if x['id']!=pid];v['care']=[x for x in v.get('care',[]) if x['pet']!=pid]
+      else:
+       assert old or len(pets)<(20 if entitled else 1);namepet=str(d.get('name','')).strip();assert 0<len(namepet)<=80
+       pet={'id':pid if old else secrets.token_hex(12),'name':namepet,'species':str(d.get('species',''))[:60],'photo':save_photo(c,d.get('photo','')) if d.get('photo') else (old or {}).get('photo','')}
+       if old and 'passport' in old:pet['passport']=old['passport']
+       if old and 'birthday' in old:pet['birthday']=old['birthday']
+       if old and 'pawId' in old:pet['pawId']=old['pawId']
+       for field in ('vet','appointment','history'):
+        pet[field]=str(d.get(field,''))[:5000] if entitled else (old or {}).get(field,'')
+       if pet['appointment']: datetime.fromisoformat(pet['appointment'])
+       v['pets']=[x for x in pets if x['id']!=pid]+[pet]
+      setprofile(c,uid,v)
+     elif a in ('savePassport','uploadPassport','deletePassportDoc'):
+      if uid not in ('owner','publisher') and not c.execute('SELECT premium FROM users WHERE id=?',(uid,)).fetchone()[0]:return self.reply({'error':'Premium required'},403)
+      v=profile(c,uid);pid=str(d.get('pet',''));pet=next((x for x in v['pets'] if x['id']==pid),None);assert pet
+      passport=pet.setdefault('passport',{});docs=passport.setdefault('documents',[])
+      if a=='savePassport':
+       for field in ('vaccinations','microchip','allergies','history'):passport[field]=str(d.get(field,''))[:5000]
+      elif a=='uploadPassport':
+       assert len(docs)<20
+       m=re.fullmatch(r'data:(application/pdf|image/jpeg|image/png|image/webp);base64,([A-Za-z0-9+/=]+)',str(d.get('file','')));assert m
+       raw=base64.b64decode(m[2],validate=True);assert 0<len(raw)<=MAX_PHOTO
+       mime=m[1];assert (mime=='application/pdf' and raw.startswith(b'%PDF-')) or (mime=='image/jpeg' and raw.startswith(bytes.fromhex('ffd8ff'))) or (mime=='image/png' and raw.startswith(bytes.fromhex('89504e470d0a1a0a'))) or (mime=='image/webp' and raw[:4]==b'RIFF' and raw[8:12]==b'WEBP')
+       ident=secrets.token_hex(16);filename=str(d.get('name','Document'))[:120];c.execute('INSERT INTO passport_docs VALUES(?,?,?,?,?,?)',(ident,uid,pid,filename,mime,raw));docs.append({'id':ident,'name':filename})
+      else:
+       ident=str(d.get('id',''));c.execute('DELETE FROM passport_docs WHERE id=? AND uid=? AND pet=?',(ident,uid,pid));passport['documents']=[x for x in docs if x['id']!=ident]
+      setprofile(c,uid,v)
+     elif a=='createRoom':
+      title=str(d.get('name','')).strip();assert 1<=len(title)<=60;rid=secrets.token_hex(16);c.execute('INSERT INTO rooms VALUES(?,?,?,1)',(rid,title,uid));c.execute('INSERT INTO memberships VALUES(?,?,0)',(uid,rid))
+     elif a in ('joinRoom','leaveRoom','muteRoom'):
+      rid=str(d.get('room',''));assert c.execute('SELECT 1 FROM rooms WHERE id=?',(rid,)).fetchone()
+      if a=='joinRoom':c.execute('INSERT OR IGNORE INTO memberships VALUES(?,?,0)',(uid,rid))
+      elif a=='leaveRoom':c.execute('DELETE FROM memberships WHERE uid=? AND room=?',(uid,rid))
+      else:c.execute('UPDATE memberships SET muted=? WHERE uid=? AND room=?',(int(bool(d.get('muted'))),uid,rid))
+     elif a=='publish':
+      assert d.get('type') in ['Lost','Found','Adopt me','Sale','Community'];item={k:str(d.get(k,'')) for k in ['type','title','location','description','photo']};assert 0<len(item['title'])<=100 and 0<len(item['location'])<=200 and 0<len(item['description'])<=3000;item.update({k:str(d.get(k,''))[:200] for k in ('species','age','breed','sex','seen','contact','temperament','fee')});item.update(coordinates(d));
+      if d.get('sos') is True:
+       assert uid!='publisher' and item['type']=='Lost' and 'lat' in item and 'lng' in item
+       if sum(1 for x in items if x.get('sos') and x.get('authorId')==uid and x.get('createdAt',0)>time.time()-3600)>=3:return self.reply({'error':'Maximum three SOS reports per hour'},429)
+       item['sos']=True
+      item['photo']=save_photo(c,item['photo']);items.insert(0,dict(item,id=secrets.token_hex(12),author=name,authorId=uid,createdAt=time.time(),likes=[],comments=[]))
+     elif a=='chat':
+      rid=str(d.get('room','general'));assert c.execute('SELECT 1 FROM rooms WHERE id=?',(rid,)).fetchone() and room_access(c,uid,rid);msg=str(d.get('message','')).strip();photo=save_photo(c,str(d.get('photo','')));assert len(msg)<=1000 and (msg or photo);items.append(dict(id=secrets.token_hex(12),name=name,authorId=uid,text=msg,time=stamp(),photo=photo,room=rid))
+     elif a in ['remove','deleteChat']:
+      item=next((x for x in items if x['id']==d.get('id')),None);assert item is not None
+      archive(c,k,item,'Removed by owner');items=[x for x in items if x['id']!=d.get('id')]
+     elif a=='markFound':
+      item=next((x for x in items if x['id']==d.get('id')),None);assert item and item['type']=='Lost' and not item.get('foundAt')
+      if uid!='owner' and item.get('authorId')!=uid:return self.reply({'error':'Only the author or owner can mark this pet found'},403)
+      item['foundAt']=time.time()
+     elif a=='deleteComment':
+      item=next((x for x in items if x['id']==d.get('id')),None);assert item is not None
+      i=d.get('index');assert isinstance(i,int) and 0<=i<len(item['comments']);archive(c,'comment',dict(postId=item['id'],comment=item['comments'].pop(i)),'Removed by owner')
+     elif a=='deleteUser':
+      target=str(d.get('id',''));assert target!='owner';row=c.execute('SELECT id,email,name,city,joined,premium FROM users WHERE id=?',(target,)).fetchone();assert row
+      archive(c,'account',dict(row),'Account deleted by owner');c.execute('DELETE FROM sessions WHERE uid=?',(target,));c.execute('DELETE FROM users WHERE id=?',(target,));c.execute('DELETE FROM passport_docs WHERE uid=?',(target,));c.execute('DELETE FROM profiles WHERE uid=?',(target,));c.execute('DELETE FROM memberships WHERE uid=?',(target,))
+     elif a in ('purge','restore'):
+      b=load(c,'bin'); entry=next((x for x in b if x['id']==d.get('id')),None);assert entry
+      obj=entry['item'];kind=entry['kind']
+      if a=='restore':
+       if kind=='account':return self.reply({'error':'Deleted accounts cannot be restored'},400)
+       if kind in ('posts','chat'):
+        obj.pop('foundAt',None);obj['createdAt']=time.time();dest=items if kind==k else load(c,kind);dest.append(obj)
+        if kind!=k:put(c,kind,dest)
+       elif kind=='places':
+        places=load(c,'places');places.append(obj);put(c,'places',places)
+       elif kind=='comment':
+        parent=next((x for x in items if x['id']==obj['postId']),None);assert parent;parent['comments'].append(obj['comment'])
+      elif re.fullmatch(r'/media/[0-9a-f]{32}',obj.get('photo','')):c.execute('DELETE FROM photos WHERE id=?',(obj['photo'][7:],))
+      put(c,'bin',[x for x in b if x['id']!=entry['id']])
+     elif a in ['like','comment']:
+      item=next((x for x in items if x['id']==d.get('id')),None);assert item is not None
+      if a=='like':
+       if uid in item['likes']:item['likes'].remove(uid)
+       else:item['likes'].append(uid)
+      else:
+       msg=str(d.get('comment','')).strip();assert 0<len(msg)<=500;item['comments'].append(dict(name=name,text=msg))
+     elif a=='premium':
+      return self.reply({'error':'Premium access is granted by the owner.'},403)
+     else:return self.reply({'error':'Unknown action'},404)
+     c.execute('UPDATE state SET v=? WHERE k=?',(json.dumps(items),k));log(a)
+    result=self.state(c,uid);c.commit();self.reply(result,cookie=cookie)
+  except psycopg.Error:self.reply({'error':'Database unavailable. Please try again later.'},503)
+  except (ValueError,TypeError,AssertionError,KeyError):self.reply({'error':'Invalid input. Check your details.'},400)
+if __name__=='__main__':
+ print('Paw Peak: http://127.0.0.1:8000',flush=True);ThreadingHTTPServer((os.getenv('PAW_BIND','0.0.0.0' if os.getenv('PORT') else '127.0.0.1'),int(os.getenv('PORT','8000'))),H).serve_forever()
