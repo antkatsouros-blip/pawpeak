@@ -156,6 +156,10 @@ PUBLIC_HTML=(ROOT/'index.html').read_bytes()
 if not PUBLIC_HTML.lstrip().lower().startswith(b'<!doctype html'):
  raise SystemExit('index.html is not HTML; restore the correct file before deployment.')
 PUBLIC_HTML_GZIP=gzip.compress(PUBLIC_HTML,compresslevel=6,mtime=0)
+PUBLIC_COLLAR_ASSETS={}
+for _name in ('paw-collar-1689eda8bbd5.jpg', 'paw-collar-e5752dfefc15.webp', 'paw-collar-c2c7679ffcc8.webp', 'paw-collar-557b18f1b586.webp', 'paw-collar-59d3cb7bc19c.webp'):
+ _asset=ROOT/_name
+ if _asset.is_file():PUBLIC_COLLAR_ASSETS["/"+_name]=(_asset.read_bytes(),"image/jpeg" if _name.endswith(".jpg") else "image/webp")
 class H(BaseHTTPRequestHandler):
  def reply(self,obj,status=200,cookie=None):
   b=json.dumps(obj).encode(); self.send_response(status);self.send_header('Content-Type','application/json');self.send_header('Cache-Control','no-store');self.send_header('X-Content-Type-Options','nosniff');
@@ -205,6 +209,11 @@ class H(BaseHTTPRequestHandler):
   self.path=urlsplit(self.path).path
   m=re.fullmatch(r'/paw-id/([0-9a-f]{32})(?:/(qr|photo))?',self.path)
   if m:return self.pawid(m[1],m[2])
+  if self.path in PUBLIC_COLLAR_ASSETS:
+   data,mime=PUBLIC_COLLAR_ASSETS[self.path]
+   self.send_response(200);self.send_header('Content-Type',mime);self.send_header('Content-Length',str(len(data)));self.send_header('Cache-Control','public, max-age=31536000, immutable');self.send_header('X-Content-Type-Options','nosniff');self.end_headers()
+   if self.command!='HEAD':self.wfile.write(data)
+   return
   if self.path in ('/manifest.webmanifest','/sw.js','/app-icon-192.png','/app-icon-512.png'):
    mime={'/manifest.webmanifest':'application/manifest+json','/sw.js':'application/javascript','/app-icon-192.png':'image/png','/app-icon-512.png':'image/png'}[self.path]
    return self.send_asset((ROOT/self.path[1:]).read_bytes(),mime)
