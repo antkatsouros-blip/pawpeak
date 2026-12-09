@@ -243,6 +243,10 @@ class H(BaseHTTPRequestHandler):
       if gift and gift.get('id')==d.get('id'):gift['unread']=False;setprofile(c,uid,v)
      elif a=='appearance':
       v=profile(c,uid);fonts=('system','serif','rounded','clean');assert d.get('colour') in ('forest','navy','plum','charcoal','sand','rose') and d.get('font') in fonts and d.get('heading','serif') in fonts;v['appearance']={'colour':d['colour'],'font':d['font'],'heading':d.get('heading','serif')};setprofile(c,uid,v)
+     elif a=='sosPrefs':
+      radius=d.get('radius');assert type(radius) is int and radius in (0,1,5,10,25)
+      pos=coordinates(d);enabled=d.get('enabled') is True;assert not enabled or radius==0 or bool(pos)
+      v=profile(c,uid);v['sosPrefs']=dict(enabled=enabled,radius=radius,**pos);setprofile(c,uid,v)
      elif a=='notifications':
       v=profile(c,uid);v['notifications']={key:bool(d.get(key)) for key in ('lost','adopt','chat','care','community')};setprofile(c,uid,v)
      elif a=='petStatus':
@@ -300,7 +304,12 @@ class H(BaseHTTPRequestHandler):
       elif a=='leaveRoom':c.execute('DELETE FROM memberships WHERE uid=? AND room=?',(uid,rid))
       else:c.execute('UPDATE memberships SET muted=? WHERE uid=? AND room=?',(int(bool(d.get('muted'))),uid,rid))
      elif a=='publish':
-      assert d.get('type') in ['Lost','Found','Adopt me','Sale','Community'];item={k:str(d.get(k,'')) for k in ['type','title','location','description','photo']};assert 0<len(item['title'])<=100 and 0<len(item['location'])<=200 and 0<len(item['description'])<=3000;item.update({k:str(d.get(k,''))[:200] for k in ('species','age','breed','sex','seen','contact','temperament','fee')});item.update(coordinates(d));item['photo']=save_photo(c,item['photo']);items.insert(0,dict(item,id=secrets.token_hex(12),author=name,authorId=uid,createdAt=time.time(),likes=[],comments=[]))
+      assert d.get('type') in ['Lost','Found','Adopt me','Sale','Community'];item={k:str(d.get(k,'')) for k in ['type','title','location','description','photo']};assert 0<len(item['title'])<=100 and 0<len(item['location'])<=200 and 0<len(item['description'])<=3000;item.update({k:str(d.get(k,''))[:200] for k in ('species','age','breed','sex','seen','contact','temperament','fee')});item.update(coordinates(d));
+      if d.get('sos') is True:
+       assert uid!='publisher' and item['type']=='Lost' and 'lat' in item and 'lng' in item
+       if sum(1 for x in items if x.get('sos') and x.get('authorId')==uid and x.get('createdAt',0)>time.time()-3600)>=3:return self.reply({'error':'Maximum three SOS reports per hour'},429)
+       item['sos']=True
+      item['photo']=save_photo(c,item['photo']);items.insert(0,dict(item,id=secrets.token_hex(12),author=name,authorId=uid,createdAt=time.time(),likes=[],comments=[]))
      elif a=='chat':
       rid=str(d.get('room','general'));assert c.execute('SELECT 1 FROM rooms WHERE id=?',(rid,)).fetchone() and room_access(c,uid,rid);msg=str(d.get('message','')).strip();photo=save_photo(c,str(d.get('photo','')));assert len(msg)<=1000 and (msg or photo);items.append(dict(id=secrets.token_hex(12),name=name,authorId=uid,text=msg,time=stamp(),photo=photo,room=rid))
      elif a in ['remove','deleteChat']:
@@ -320,7 +329,7 @@ class H(BaseHTTPRequestHandler):
       b=load(c,'bin'); entry=next((x for x in b if x['id']==d.get('id')),None);assert entry
       obj=entry['item'];kind=entry['kind']
       if a=='restore':
-       if kind=='account':return self.reply({'error':'Deleted accounts cannot be restored'},400)
+       if kind=='account':return self.replAy({'error':'Deleted accounts cannot be restored'},400)
        if kind in ('posts','chat'):
         obj.pop('foundAt',None);obj['createdAt']=time.time();dest=items if kind==k else load(c,kind);dest.append(obj)
         if kind!=k:put(c,kind,dest)
