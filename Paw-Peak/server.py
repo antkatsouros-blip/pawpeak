@@ -151,6 +151,11 @@ def sweep():
   except Exception as e: print('Expiry check:',e,flush=True)
   time.sleep(30)
 threading.Thread(target=sweep,daemon=True).start()
+import gzip
+PUBLIC_HTML=(ROOT/'index.html').read_bytes()
+if not PUBLIC_HTML.lstrip().lower().startswith(b'<!doctype html'):
+ raise SystemExit('index.html is not HTML; restore the correct file before deployment.')
+PUBLIC_HTML_GZIP=gzip.compress(PUBLIC_HTML,compresslevel=6,mtime=0)
 class H(BaseHTTPRequestHandler):
  def reply(self,obj,status=200,cookie=None):
   b=json.dumps(obj).encode(); self.send_response(status);self.send_header('Content-Type','application/json');self.send_header('Cache-Control','no-store');self.send_header('X-Content-Type-Options','nosniff');
@@ -167,8 +172,9 @@ class H(BaseHTTPRequestHandler):
   blocked=set(profile(c,uid).get('blocked',[])) if uid and not owner else set()
   posts=[p for p in posts if p.get('authorId') not in blocked]
   chat=[m for m in chat if m.get('authorId') not in blocked]
+  allowed_rooms={r[0] for r in c.execute('SELECT room FROM memberships WHERE uid=?',(uid,))} if uid and not owner else set()
   for p in posts:p['likes']=[uid] * int(uid in p['likes']) + ['other']*(len(p['likes'])-int(uid in p['likes']))
-  return {'emailReady':email_ready(),'reports':load(c,'reports') if owner else [],'announcement':load(c,'announcement'),'petFacts':PET_FACTS if (uid in ('owner','publisher') or bool(u and u['premium'])) else [],'places':load(c,'places'),'checkout':{k:v for k in ('PREMIUM','FOREST','SAND','MIDNIGHT','ROSE') if (v:=os.getenv('PAW_CHECKOUT_'+k,'' )).startswith('https://buy.stripe.com/')},'session':uid,'user':dict(u) if u else ({'name':'Publisher','premium':1} if uid=='publisher' else None),'owner':owner,'publisher':uid=='publisher','posts':posts,'chat':[m for m in chat if room_access(c,uid,m.get('room','general'))], 'profile':public_profile(c,uid) if uid else {}, 'rooms':room_list(c,uid),'users':[dict(r,pets=[{k:p.get(k,'') for k in ('id','name','species','photo')} for p in profile(c,r['id'])['pets']]) for r in c.execute('SELECT id,email,name,city,joined,premium FROM users')] if owner else [],'bin':load(c,'bin') if owner else [],'logs':[dict(r) for r in c.execute('SELECT name,email,t,kind FROM visits ORDER BY t DESC')] if owner else []}
+  return {'emailReady':email_ready(),'reports':load(c,'reports') if owner else [],'announcement':load(c,'announcement'),'petFacts':PET_FACTS if (uid in ('owner','publisher') or bool(u and u['premium'])) else [],'places':load(c,'places'),'checkout':{k:v for k in ('PREMIUM','FOREST','SAND','MIDNIGHT','ROSE') if (v:=os.getenv('PAW_CHECKOUT_'+k,'' )).startswith('https://buy.stripe.com/')},'session':uid,'user':dict(u) if u else ({'name':'Publisher','premium':1} if uid=='publisher' else None),'owner':owner,'publisher':uid=='publisher','posts':posts,'chat':[m for m in chat if uid and (owner or m.get('room','general') in allowed_rooms)], 'profile':public_profile(c,uid) if uid else {}, 'rooms':room_list(c,uid),'users':[dict(r,pets=[{k:p.get(k,'') for k in ('id','name','species','photo')} for p in profile(c,r['id'])['pets']]) for r in c.execute('SELECT id,email,name,city,joined,premium FROM users')] if owner else [],'bin':load(c,'bin') if owner else [],'logs':[dict(r) for r in c.execute('SELECT name,email,t,kind FROM visits ORDER BY t DESC')] if owner else []}
  def send_asset(self,data,mime):
   self.send_response(200);self.send_header('Content-Type',mime);self.send_header('Cache-Control','no-store');self.send_header('X-Content-Type-Options','nosniff');self.send_header('Content-Length',str(len(data)));self.end_headers()
   if self.command!='HEAD':self.wfile.write(data)
@@ -226,7 +232,12 @@ class H(BaseHTTPRequestHandler):
    if not row:return self.reply({'error':'Not found'},404)
    self.send_response(200);self.send_header('Content-Type',row[0]);self.send_header('Content-Length',str(len(row[1])));self.send_header('X-Content-Type-Options','nosniff');self.send_header('Cache-Control','no-store');self.end_headers();self.wfile.write(row[1])
   elif self.path=='/':
-   self.send_response(200);self.send_header('Content-Type','text/html; charset=utf-8');self.send_header('Cache-Control','no-store');self.send_header('X-Content-Type-Options','nosniff');self.send_header('X-Frame-Options','DENY');self.end_headers();self.wfile.write((ROOT/'index.html').read_bytes())
+   accept=self.headers.get('Accept-Encoding','')
+   use_gzip=any(part.split(';')[0].strip().lower()=='gzip' and all(not (q.strip().startswith('q=') and float(q.strip()[2:])==0) for q in part.split(';')[1:]) for part in accept.split(',') if re.fullmatch(r'\s*gzip(?:\s*;\s*q=(?:0(?:\.\d+)?|1(?:\.0+)?))?\s*',part,re.I))
+   data=PUBLIC_HTML_GZIP if use_gzip else PUBLIC_HTML
+   self.send_response(200);self.send_header('Content-Type','text/html; charset=utf-8');self.send_header('Cache-Control','no-store');self.send_header('X-Content-Type-Options','nosniff');self.send_header('X-Frame-Options','DENY');self.send_header('Vary','Accept-Encoding');self.send_header('Content-Length',str(len(data)))
+   if use_gzip:self.send_header('Content-Encoding','gzip')
+   self.end_headers();self.wfile.write(data)
   else:self.reply({'error':'Not found'},404)
  def do_POST(self):
   try:
