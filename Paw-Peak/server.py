@@ -101,7 +101,7 @@ with db() as c:
   c.execute('ALTER TABLE '+table+' ENABLE ROW LEVEL SECURITY')
   c.execute('REVOKE ALL ON TABLE '+table+' FROM anon, authenticated')
  for rid,title in [('general','General'),('dogs','Dog lovers'),('cats','Cat lovers'),('help','Lost & found help')]: c.execute('INSERT OR IGNORE INTO rooms VALUES(?,?,?,0)',(rid,title,'owner'))
- for k in ['posts','chat','bin','places']: c.execute('INSERT OR IGNORE INTO state VALUES(?,?)',(k,'[]'))
+ for k in ['posts','chat','bin','places','support']: c.execute('INSERT OR IGNORE INTO state VALUES(?,?)',(k,'[]'))
  c.execute('INSERT OR IGNORE INTO state VALUES(?,?)',('announcement','true'))
  c.execute('INSERT OR IGNORE INTO state VALUES(?,?)',('reports','[]'))
  c.execute('CREATE TABLE IF NOT EXISTS email_tokens(token TEXT PRIMARY KEY, uid TEXT, purpose TEXT, expiry BIGINT)')
@@ -115,6 +115,14 @@ def load(c,k): return json.loads(c.execute('SELECT v FROM state WHERE k=?',(k,))
 def put(c,k,v): c.execute('UPDATE state SET v=? WHERE k=?',(json.dumps(v),k))
 def profile(c,uid):
  r=c.execute('SELECT data FROM profiles WHERE uid=?',(uid,)).fetchone();return json.loads(r[0]) if r else {'petStatus':'','pets':[]}
+def tier(c,uid):
+ if uid in ('owner','publisher'):return 1
+ row=c.execute('SELECT premium FROM users WHERE id=?',(uid,)).fetchone()
+ return int(row[0] or 0) if row else 0
+def pet_limit(c,uid):
+ t=tier(c,uid)
+ return (20 if t==1 else 2 if t==2 else 5 if t==3 else 1)+(max(0,min(100,int(profile(c,uid).get('extraPets',0)))) if t in (2,3) else 0)
+def complete_access(c,uid):return tier(c,uid) in (1,3)
 def public_profile(c,uid):
  v=profile(c,uid)
  row=c.execute('SELECT premium FROM users WHERE id=?',(uid,)).fetchone()
@@ -122,6 +130,8 @@ def public_profile(c,uid):
   for pet in v.get('pets',[]):
    for field in ('passport','vet','appointment','history'):pet.pop(field,None)
   v.pop('care',None);v.pop('savedFacts',None)
+ if not complete_access(c,uid):
+  for pet in v.get('pets',[]):pet.pop('passport',None)
  return v
 def setprofile(c,uid,v): c.execute('INSERT OR REPLACE INTO profiles VALUES(?,?)',(uid,json.dumps(v)))
 def room_access(c,uid,rid):
@@ -179,7 +189,7 @@ class H(BaseHTTPRequestHandler):
   allowed_rooms={r[0] for r in c.execute('SELECT room FROM memberships WHERE uid=?',(uid,))} if uid and not owner else set()
   for p in posts:
    likes=p.get('likes') or [];p['likes']=[uid] * int(uid in likes) + ['other']*(len(likes)-int(uid in likes))
-  return {'emailReady':email_ready(),'reports':load(c,'reports') if owner else [],'announcement':load(c,'announcement'),'petFacts':PET_FACTS if (uid in ('owner','publisher') or bool(u and u['premium'])) else [],'places':load(c,'places'),'checkout':{k:v for k in ('PREMIUM','FOREST','SAND','MIDNIGHT','ROSE') if (v:=os.getenv('PAW_CHECKOUT_'+k,'' )).startswith('https://buy.stripe.com/')},'session':uid,'user':dict(u) if u else ({'name':'Publisher','premium':1} if uid=='publisher' else None),'owner':owner,'publisher':uid=='publisher','posts':posts,'chat':[m for m in chat if uid and (owner or m.get('room','general') in allowed_rooms)], 'profile':public_profile(c,uid) if uid else {}, 'rooms':room_list(c,uid),'users':[dict(r,pets=[{k:p.get(k,'') for k in ('id','name','species','photo')} for p in profile(c,r['id'])['pets']]) for r in c.execute('SELECT id,email,name,city,joined,premium FROM users')] if owner else [],'bin':load(c,'bin') if owner else [],'logs':[dict(r) for r in c.execute('SELECT name,email,t,kind FROM visits ORDER BY t DESC')] if owner else []}
+  return {'support': [t for t in load(c,'support') if owner or (uid and t['uid']==uid)] if uid else [],'emailReady':email_ready(),'reports':load(c,'reports') if owner else [],'announcement':load(c,'announcement'),'petFacts':PET_FACTS if (uid in ('owner','publisher') or bool(u and u['premium'])) else [],'places':load(c,'places'),'checkout':{},'session':uid,'user':dict(u) if u else ({'name':'Publisher','premium':1} if uid=='publisher' else None),'owner':owner,'publisher':uid=='publisher','posts':posts,'chat':[m for m in chat if uid and (owner or m.get('room','general') in allowed_rooms)], 'profile':public_profile(c,uid) if uid else {}, 'rooms':room_list(c,uid),'users':[dict(r,extraPets=profile(c,r['id']).get('extraPets',0),pets=[{k:p.get(k,'') for k in ('id','name','species','photo')} for p in profile(c,r['id'])['pets']]) for r in c.execute('SELECT id,email,name,city,joined,premium FROM users')] if owner else [],'bin':load(c,'bin') if owner else [],'logs':[dict(r) for r in c.execute('SELECT name,email,t,kind FROM visits ORDER BY t DESC')] if owner else []}
  def send_asset(self,data,mime):
   self.send_response(200);self.send_header('Content-Type',mime);self.send_header('Cache-Control','no-store');self.send_header('X-Content-Type-Options','nosniff');self.send_header('Content-Length',str(len(data)));self.end_headers()
   if self.command!='HEAD':self.wfile.write(data)
@@ -239,7 +249,7 @@ class H(BaseHTTPRequestHandler):
     print('State data error:',type(exc).__name__,flush=True);self.reply({'error':'Unable to load account data. Please contact support.'},500)
   elif re.fullmatch(r'/passport/[0-9a-f]{32}',self.path):
    with db() as c:
-    uid=self.uid(c);allowed=uid in ('owner','publisher') or bool(uid and c.execute('SELECT premium FROM users WHERE id=?',(uid,)).fetchone()[0]);row=c.execute('SELECT mime,data FROM passport_docs WHERE id=? AND uid=?',(self.path[10:],uid)).fetchone() if allowed else None
+    uid=self.uid(c);allowed=complete_access(c,uid);row=c.execute('SELECT mime,data FROM passport_docs WHERE id=? AND uid=?',(self.path[10:],uid)).fetchone() if allowed else None
    if not row:return self.reply({'error':'Not found'},404)
    self.send_response(200);self.send_header('Content-Type',row[0]);self.send_header('Content-Disposition','attachment');self.send_header('Cache-Control','no-store');self.send_header('X-Content-Type-Options','nosniff');self.end_headers();self.wfile.write(row[1])
   elif re.fullmatch(r'/media/[0-9a-f]{32}',self.path):
@@ -329,7 +339,29 @@ class H(BaseHTTPRequestHandler):
      if not uid:return self.reply({'error':'Sign in first'},401)
      if a in ('remove','deleteChat','deleteComment','deleteUser','purge','restore','setPremium','deletePlace','verifyPlace') and uid!='owner':return self.reply({'error':'Owner access required'},403)
      k='chat' if a in ('chat','deleteChat') else 'posts';items=json.loads(c.execute('SELECT v FROM state WHERE k=?',(k,)).fetchone()[0]);u=c.execute('SELECT name FROM users WHERE id=?',(uid,)).fetchone();name='Paw Peak · Owner' if uid=='owner' else 'Paw Peak · Publisher' if uid=='publisher' else u[0]
-     if a=='blockUser':
+     if a=='collarRequest':
+      assert uid not in ('owner','publisher')
+      pet=next((x for x in profile(c,uid)['pets'] if x['id']==d.get('pet')),None);assert pet
+      colour=d.get('colour');size=d.get('size');assert colour in ('Forest green','Sand','Midnight','Rose') and size in ('S','M','L')
+      namepet=str(d.get('name','')).strip();assert 0<len(namepet)<=80
+      t=tier(c,uid);price='15.29' if t==2 else '13.59' if t in (1,3) else '16.99'
+      tickets=load(c,'support');assert sum(x['uid']==uid for x in tickets)<100
+      tickets.append({'id':secrets.token_hex(12),'uid':uid,'subject':'Collar order enquiry','kind':'collar','petId':pet['id'],'message':f'{colour} / {size} / Tag: {namepet} / Pet: {pet["name"]} / Indicative price EUR {price}. No payment taken.','reply':'','date':stamp()});put(c,'support',tickets)
+     elif a=='approveCollarQR':
+      if uid!='owner':return self.reply({'error':'Owner access required'},403)
+      tickets=load(c,'support');ticket=next((x for x in tickets if x['id']==d.get('id') and x.get('kind')=='collar'),None);assert ticket
+      target=ticket['uid'];assert c.execute('SELECT 1 FROM users WHERE id=?',(target,)).fetchone()
+      v=profile(c,target);pet=next((x for x in v['pets'] if x['id']==ticket.get('petId')),None);assert pet
+      pet['collarQRApproved']=True;ticket['qrApproved']=True;setprofile(c,target,v);put(c,'support',tickets)
+     elif a=='supportSend':
+      subject=str(d.get('subject','')).strip();message=str(d.get('message','')).strip();assert 0<len(subject)<=80 and 0<len(message)<=2000
+      tickets=load(c,'support');assert sum(t['uid']==uid for t in tickets)<100
+      tickets.append({'id':secrets.token_hex(12),'uid':uid,'subject':subject,'message':message,'reply':'','date':stamp()});put(c,'support',tickets)
+     elif a=='supportReply':
+      if uid!='owner':return self.reply({'error':'Owner access required'},403)
+      reply=str(d.get('reply','')).strip();assert 0<len(reply)<=2000
+      tickets=load(c,'support');ticket=next((t for t in tickets if t['id']==d.get('id')),None);assert ticket;ticket['reply']=reply;put(c,'support',tickets)
+     elif a=='blockUser':
       target=str(d.get('id',''));assert target!=uid and target not in ('owner','publisher') and c.execute('SELECT 1 FROM users WHERE id=?',(target,)).fetchone()
       v=profile(c,uid);blocked=set(v.get('blocked',[]));blocked.add(target) if d.get('enabled') is True else blocked.discard(target);v['blocked']=sorted(blocked);setprofile(c,uid,v)
      elif a=='reportContent':
@@ -345,7 +377,9 @@ class H(BaseHTTPRequestHandler):
       assert type(d.get('enabled')) is bool;put(c,'announcement',d['enabled'])
      elif a=='pawId':
       v=profile(c,uid);pet=next((x for x in v['pets'] if x['id']==d.get('id')),None);assert pet is not None
-      old=pet.get('pawId',{});contact=str(d.get('contact','')).strip();assert len(contact)<=200
+      old=pet.get('pawId',{});
+      if not pet.get('collarQRApproved') and not old.get('token'):return self.reply({'error':'The owner must approve a collar request before QR activation.'},403)
+      contact=str(d.get('contact','')).strip();assert len(contact)<=200
       pet['pawId']={'token':old.get('token') or secrets.token_hex(16),'enabled':d.get('enabled') is True,'showPhoto':d.get('showPhoto') is True,'missing':d.get('missing') is True,'contact':contact};setprofile(c,uid,v)
      elif a=='birthday':
       if uid not in ('owner','publisher') and not c.execute('SELECT premium FROM users WHERE id=?',(uid,)).fetchone()[0]:return self.reply({'error':'Premium required'},403)
@@ -364,6 +398,13 @@ class H(BaseHTTPRequestHandler):
       if a=='deletePlace':archive(c,'places',entry,'Removed by owner');places.remove(entry)
       else:entry['verified']=True
       put(c,'places',places)
+     elif a=='setPlan':
+      if uid!='owner':return self.reply({'error':'Owner access required'},403)
+      target=str(d.get('id',''));plan=d.get('plan');extra=d.get('extraPets',0)
+      assert plan in ('free','care','complete','legacy') and type(extra) is int and 0<=extra<=100
+      assert c.execute('SELECT 1 FROM users WHERE id=?',(target,)).fetchone()
+      c.execute('UPDATE users SET premium=? WHERE id=?',({'free':0,'legacy':1,'care':2,'complete':3}[plan],target))
+      v=profile(c,target);v['extraPets']=extra if plan in ('care','complete') else 0;setprofile(c,target,v)
      elif a=='setPremium':
       target=str(d.get('id',''));assert isinstance(d.get('enabled'),bool);old=c.execute('SELECT premium FROM users WHERE id=?',(target,)).fetchone();assert old;c.execute('UPDATE users SET premium=? WHERE id=?',(int(d['enabled']),target))
       v=profile(c,target)
@@ -410,18 +451,21 @@ class H(BaseHTTPRequestHandler):
        c.execute('DELETE FROM passport_docs WHERE uid=? AND pet=?',(uid,pid))
        assert old;v['pets']=[x for x in pets if x['id']!=pid];v['care']=[x for x in v.get('care',[]) if x['pet']!=pid]
       else:
-       assert old or len(pets)<(20 if entitled else 1);namepet=str(d.get('name','')).strip();assert 0<len(namepet)<=80
+       
+       if not old and len(pets)>=pet_limit(c,uid):return self.reply({'error':'Pet limit reached for your membership. Contact support for additional pets.'},403)
+       namepet=str(d.get('name','')).strip();assert 0<len(namepet)<=80
        pet={'id':pid if old else secrets.token_hex(12),'name':namepet,'species':str(d.get('species',''))[:60],'photo':save_photo(c,d.get('photo','')) if d.get('photo') else (old or {}).get('photo','')}
        if old and 'passport' in old:pet['passport']=old['passport']
        if old and 'birthday' in old:pet['birthday']=old['birthday']
        if old and 'pawId' in old:pet['pawId']=old['pawId']
+       if old and old.get('collarQRApproved'):pet['collarQRApproved']=True
        for field in ('vet','appointment','history'):
         pet[field]=str(d.get(field,''))[:5000] if entitled else (old or {}).get(field,'')
        if pet['appointment']: datetime.fromisoformat(pet['appointment'])
        v['pets']=[x for x in pets if x['id']!=pid]+[pet]
       setprofile(c,uid,v)
      elif a in ('savePassport','uploadPassport','deletePassportDoc'):
-      if uid not in ('owner','publisher') and not c.execute('SELECT premium FROM users WHERE id=?',(uid,)).fetchone()[0]:return self.reply({'error':'Premium required'},403)
+      if not complete_access(c,uid):return self.reply({'error':'Paw Complete required'},403)
       v=profile(c,uid);pid=str(d.get('pet',''));pet=next((x for x in v['pets'] if x['id']==pid),None);assert pet
       passport=pet.setdefault('passport',{});docs=passport.setdefault('documents',[])
       if a=='savePassport':
