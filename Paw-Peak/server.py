@@ -162,7 +162,7 @@ for _name in ('paw-collar-1689eda8bbd5.jpg', 'paw-collar-e5752dfefc15.webp', 'pa
  if _asset.is_file():PUBLIC_COLLAR_ASSETS["/"+_name]=(_asset.read_bytes(),"image/jpeg" if _name.endswith(".jpg") else "image/webp")
 class H(BaseHTTPRequestHandler):
  def reply(self,obj,status=200,cookie=None):
-  b=json.dumps(obj).encode(); self.send_response(status);self.send_header('Content-Type','application/json');self.send_header('Cache-Control','no-store');self.send_header('X-Content-Type-Options','nosniff');
+  b=json.dumps(obj).encode(); self.send_response(status);self.send_header('Content-Type','application/json');self.send_header('Cache-Control','no-store');self.send_header('X-Content-Type-Options','nosniff');self.send_header('Content-Length',str(len(b)));
   if cookie is not None:self.send_header('Set-Cookie','paw_session='+cookie+'; Path=/; HttpOnly; SameSite=Lax; Max-Age='+('604800' if cookie else '0')+('; Secure' if SECURE else ''))
   self.end_headers();self.wfile.write(b)
  def token(self):
@@ -177,7 +177,8 @@ class H(BaseHTTPRequestHandler):
   posts=[p for p in posts if p.get('authorId') not in blocked]
   chat=[m for m in chat if m.get('authorId') not in blocked]
   allowed_rooms={r[0] for r in c.execute('SELECT room FROM memberships WHERE uid=?',(uid,))} if uid and not owner else set()
-  for p in posts:p['likes']=[uid] * int(uid in p['likes']) + ['other']*(len(p['likes'])-int(uid in p['likes']))
+  for p in posts:
+   likes=p.get('likes') or [];p['likes']=[uid] * int(uid in likes) + ['other']*(len(likes)-int(uid in likes))
   return {'emailReady':email_ready(),'reports':load(c,'reports') if owner else [],'announcement':load(c,'announcement'),'petFacts':PET_FACTS if (uid in ('owner','publisher') or bool(u and u['premium'])) else [],'places':load(c,'places'),'checkout':{k:v for k in ('PREMIUM','FOREST','SAND','MIDNIGHT','ROSE') if (v:=os.getenv('PAW_CHECKOUT_'+k,'' )).startswith('https://buy.stripe.com/')},'session':uid,'user':dict(u) if u else ({'name':'Publisher','premium':1} if uid=='publisher' else None),'owner':owner,'publisher':uid=='publisher','posts':posts,'chat':[m for m in chat if uid and (owner or m.get('room','general') in allowed_rooms)], 'profile':public_profile(c,uid) if uid else {}, 'rooms':room_list(c,uid),'users':[dict(r,pets=[{k:p.get(k,'') for k in ('id','name','species','photo')} for p in profile(c,r['id'])['pets']]) for r in c.execute('SELECT id,email,name,city,joined,premium FROM users')] if owner else [],'bin':load(c,'bin') if owner else [],'logs':[dict(r) for r in c.execute('SELECT name,email,t,kind FROM visits ORDER BY t DESC')] if owner else []}
  def send_asset(self,data,mime):
   self.send_response(200);self.send_header('Content-Type',mime);self.send_header('Cache-Control','no-store');self.send_header('X-Content-Type-Options','nosniff');self.send_header('Content-Length',str(len(data)));self.end_headers()
@@ -228,8 +229,14 @@ class H(BaseHTTPRequestHandler):
   if self.command=='HEAD':
    self.send_response(200 if self.path=='/' else 404);self.send_header('Content-Type','text/html; charset=utf-8');self.end_headers();return
   if self.path=='/api/state':
-   with db() as c:
-    c.execute('BEGIN IMMEDIATE');self.reply(self.state(c,self.uid(c)))
+   try:
+    with db() as c:
+     c.execute('BEGIN IMMEDIATE');result=self.state(c,self.uid(c))
+    self.reply(result)
+   except psycopg.Error as exc:
+    print('State database error:',type(exc).__name__,getattr(exc,'sqlstate',None),flush=True);self.reply({'error':'Database unavailable. Please try again later.'},503)
+   except (ValueError,TypeError,KeyError) as exc:
+    print('State data error:',type(exc).__name__,flush=True);self.reply({'error':'Unable to load account data. Please contact support.'},500)
   elif re.fullmatch(r'/passport/[0-9a-f]{32}',self.path):
    with db() as c:
     uid=self.uid(c);allowed=uid in ('owner','publisher') or bool(uid and c.execute('SELECT premium FROM users WHERE id=?',(uid,)).fetchone()[0]);row=c.execute('SELECT mime,data FROM passport_docs WHERE id=? AND uid=?',(self.path[10:],uid)).fetchone() if allowed else None
@@ -250,7 +257,7 @@ class H(BaseHTTPRequestHandler):
   else:self.reply({'error':'Not found'},404)
  def do_POST(self):
   try:
-   if self.headers.get('Origin') not in (None,('https' if SECURE else 'http')+'://'+self.headers.get('Host','')):return self.reply({'error':'Invalid origin'},403)
+   if self.headers.get('Origin') not in (None,PUBLIC_ORIGIN,('https' if SECURE else 'http')+'://'+self.headers.get('Host','')):return self.reply({'error':'Invalid origin'},403)
    if self.headers.get('Content-Type','').split(';')[0]!='application/json':return self.reply({'error':'JSON required'},415)
    n=int(self.headers.get('Content-Length','0')); assert 0<n<15*1024*1024;d=json.loads(self.rfile.read(n));a=self.path.removeprefix('/api/');
    with db() as c:
@@ -264,9 +271,14 @@ class H(BaseHTTPRequestHandler):
      if action=='premiumRequest' and c.execute('SELECT 1 FROM visits WHERE uid=? AND kind=? AND t>?',(uid,action,time.time()-300)).fetchone():return
      c.execute('INSERT INTO visits VALUES(?,?,?,?,?)',(uid,*label,time.time(),action))
     if a in ('login','register','owner','publisher'):
-     now=int(time.time());ip=self.client_address[0];c.execute('DELETE FROM attempts WHERE t<?',(now-900,));count=c.execute('SELECT count(*) FROM attempts WHERE ip=?',(ip,)).fetchone()[0]
-     if count>=10:return self.reply({'error':'Too many attempts. Try again in 15 minutes.'},429)
-     c.execute('INSERT INTO attempts VALUES(?,?)',(ip,now));p=str(d.get('password',''));email=str(d.get('email','')).strip().lower();assert len(p)<=256
+     now=int(time.time());ip=self.client_address[0];p=str(d.get('password',''));email=str(d.get('email','')).strip().lower();assert len(p)<=256 and len(email)<=254
+     identity=a if a in ('owner','publisher') else email
+     key='auth:'+hashlib.sha256((ip+'|'+identity).encode()).hexdigest();global_key='auth-global:'+ip
+     c.execute('DELETE FROM attempts WHERE t<?',(now-900,))
+     count=c.execute('SELECT count(*) FROM attempts WHERE ip=?',(key,)).fetchone()[0]
+     total=c.execute('SELECT count(*) FROM attempts WHERE ip=?',(global_key,)).fetchone()[0]
+     if count>=10 or total>=120:return self.reply({'error':'Too many attempts. Try again in 15 minutes.'},429)
+     c.execute('INSERT INTO attempts VALUES(?,?)',(key,now));c.execute('INSERT INTO attempts VALUES(?,?)',(global_key,now))
      if a=='publisher':
       if not PUBLISHER or not hmac.compare_digest(p.encode(),PUBLISHER.encode()):c.commit();return self.reply({'error':'Incorrect credentials'},401)
       uid='publisher'
@@ -282,7 +294,7 @@ class H(BaseHTTPRequestHandler):
       u=c.execute('SELECT * FROM users WHERE email=?',(email,)).fetchone();salt=u['salt'] if u else '0'*32;calculated=hashpw(p,salt)
       if not u or not hmac.compare_digest(calculated,u['pw']):c.commit();return self.reply({'error':'Incorrect credentials'},401)
       uid=u['id']
-     c.execute('DELETE FROM sessions WHERE token=?',(hashlib.sha256(self.token().encode()).hexdigest(),));cookie=secrets.token_urlsafe(32);c.execute('INSERT INTO sessions VALUES(?,?,?)',(hashlib.sha256(cookie.encode()).hexdigest(),uid,now+604800));log(a)
+     c.execute('DELETE FROM sessions WHERE token=?',(hashlib.sha256(self.token().encode()).hexdigest(),));cookie=secrets.token_urlsafe(32);c.execute('INSERT INTO sessions VALUES(?,?,?)',(hashlib.sha256(cookie.encode()).hexdigest(),uid,now+604800));log(a);c.execute('DELETE FROM attempts WHERE ip=?',(key,))
     elif a in ('requestReset','requestVerify'):
      if not email_ready():return self.reply({'error':'Email service is not configured yet.'},503)
      if a=='requestVerify':
@@ -478,7 +490,8 @@ class H(BaseHTTPRequestHandler):
      else:return self.reply({'error':'Unknown action'},404)
      c.execute('UPDATE state SET v=? WHERE k=?',(json.dumps(items),k));log(a)
     result=self.state(c,uid);c.commit();self.reply(result,cookie=cookie)
-  except psycopg.Error:self.reply({'error':'Database unavailable. Please try again later.'},503)
+  except psycopg.Error as exc:
+   print('API database error:',a if 'a' in locals() else 'unknown',type(exc).__name__,getattr(exc,'sqlstate',None),flush=True);self.reply({'error':'Database unavailable. Please try again later.'},503)
   except (ValueError,TypeError,AssertionError,KeyError):self.reply({'error':'Invalid input. Check your details.'},400)
 if __name__=='__main__':
  print('Paw Peak: http://127.0.0.1:8000',flush=True);ThreadingHTTPServer((os.getenv('PAW_BIND','0.0.0.0' if os.getenv('PORT') else '127.0.0.1'),int(os.getenv('PORT','8000'))),H).serve_forever()
