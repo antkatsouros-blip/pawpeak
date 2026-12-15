@@ -85,6 +85,20 @@ def send_account_email(c,uid,purpose):
  except (OSError,ValueError,KeyError):
   c.execute('DELETE FROM email_tokens WHERE token=?',(digest,));print('Account email delivery failed',flush=True);return False
  return True
+def order_price(c,uid,kind,cycle,qty):
+ if cycle not in ('monthly','annual') or type(qty) is not int or not 1<=qty<=100:raise ValueError('Invalid order')
+ t=tier(c,uid)
+ if kind in ('care','complete') and qty==1:return (399 if kind=='care' else 799) if cycle=='monthly' else (3999 if kind=='care' else 7999)
+ if kind=='extra_pet' and t in (2,3) and qty+int(profile(c,uid).get('extraPets',0))<=100:return qty*(99 if cycle=='monthly' else 1188)
+ if kind=='collar' and qty==1 and cycle=='monthly':return 1529 if t==2 else 1359 if t in (1,3) else 1699
+ raise ValueError('Invalid purchase or membership')
+def send_order_email(address,subject,body):
+ if not email_ready():return False
+ try:
+  payload={'sender':{'name':'Paw Peak','email':os.environ['PAW_EMAIL_FROM']},'to':[{'email':address}],'subject':subject,'textContent':body}
+  req=Request('https://api.brevo.com/v3/smtp/email',data=json.dumps(payload).encode(),headers={'api-key':os.environ['PAW_BREVO_API_KEY'],'Content-Type':'application/json'},method='POST')
+  with urlopen(req,timeout=10) as response:return response.status in (200,201,202)
+ except (OSError,ValueError,KeyError):return False
 def db():
  return PGConnection()
 def stamp(): return datetime.now().isoformat(timespec='seconds')
@@ -102,7 +116,7 @@ with db() as c:
   c.execute('ALTER TABLE '+table+' ENABLE ROW LEVEL SECURITY')
   c.execute('REVOKE ALL ON TABLE '+table+' FROM anon, authenticated')
  for rid,title in [('general','General'),('dogs','Dog lovers'),('cats','Cat lovers'),('help','Lost & found help')]: c.execute('INSERT OR IGNORE INTO rooms VALUES(?,?,?,0)',(rid,title,'owner'))
- for k in ['posts','chat','bin','places','support']: c.execute('INSERT OR IGNORE INTO state VALUES(?,?)',(k,'[]'))
+ for k in ['posts','chat','bin','places','support','orders']: c.execute('INSERT OR IGNORE INTO state VALUES(?,?)',(k,'[]'))
  c.execute('INSERT OR IGNORE INTO state VALUES(?,?)',('announcement','true'))
  c.execute('INSERT OR IGNORE INTO state VALUES(?,?)',('reports','[]'))
  c.execute('CREATE TABLE IF NOT EXISTS email_tokens(token TEXT PRIMARY KEY, uid TEXT, purpose TEXT, expiry BIGINT)')
@@ -190,7 +204,7 @@ class H(BaseHTTPRequestHandler):
   allowed_rooms={r[0] for r in c.execute('SELECT room FROM memberships WHERE uid=?',(uid,))} if uid and not owner else set()
   for p in posts:
    likes=p.get('likes') or [];p['likes']=[uid] * int(uid in likes) + ['other']*(len(likes)-int(uid in likes))
-  return {'support': [t for t in load(c,'support') if owner or (uid and t['uid']==uid)] if uid else [],'emailReady':email_ready(),'reports':load(c,'reports') if owner else [],'announcement':load(c,'announcement'),'petFacts':PET_FACTS if (uid in ('owner','publisher') or bool(u and u['premium'])) else [],'places':load(c,'places'),'checkout':{},'session':uid,'user':dict(u) if u else ({'name':'Publisher','premium':1} if uid=='publisher' else None),'owner':owner,'publisher':uid=='publisher','posts':posts,'chat':[m for m in chat if uid and (owner or m.get('room','general') in allowed_rooms)], 'profile':public_profile(c,uid) if uid else {}, 'rooms':room_list(c,uid),'users':[dict(r,extraPets=profile(c,r['id']).get('extraPets',0),pets=[{k:p.get(k,'') for k in ('id','name','species','photo')} for p in profile(c,r['id'])['pets']]) for r in c.execute('SELECT id,email,name,city,joined,premium FROM users')] if owner else [],'bin':load(c,'bin') if owner else [],'logs':[dict(r) for r in c.execute('SELECT name,email,t,kind FROM visits ORDER BY t DESC')] if owner else []}
+  return {'orders':[o for o in load(c,'orders') if owner or (uid and o['uid']==uid)],'support': [t for t in load(c,'support') if owner or (uid and t['uid']==uid)] if uid else [],'emailReady':email_ready(),'reports':load(c,'reports') if owner else [],'announcement':load(c,'announcement'),'petFacts':PET_FACTS if (uid in ('owner','publisher') or bool(u and u['premium'])) else [],'places':load(c,'places'),'checkout':{},'session':uid,'user':dict(u) if u else ({'name':'Publisher','premium':1} if uid=='publisher' else None),'owner':owner,'publisher':uid=='publisher','posts':posts,'chat':[m for m in chat if uid and (owner or m.get('room','general') in allowed_rooms)], 'profile':public_profile(c,uid) if uid else {}, 'rooms':room_list(c,uid),'users':[dict(r,extraPets=profile(c,r['id']).get('extraPets',0),pets=[{k:p.get(k,'') for k in ('id','name','species','photo')} for p in profile(c,r['id'])['pets']]) for r in c.execute('SELECT id,email,name,city,joined,premium FROM users')] if owner else [],'bin':load(c,'bin') if owner else [],'logs':[dict(r) for r in c.execute('SELECT name,email,t,kind FROM visits ORDER BY t DESC')] if owner else []}
  def send_asset(self,data,mime):
   self.send_response(200);self.send_header('Content-Type',mime);self.send_header('Cache-Control','no-store');self.send_header('X-Content-Type-Options','nosniff');self.send_header('Content-Length',str(len(data)));self.end_headers()
   if self.command!='HEAD':self.wfile.write(data)
@@ -272,7 +286,7 @@ class H(BaseHTTPRequestHandler):
    if self.headers.get('Content-Type','').split(';')[0]!='application/json':return self.reply({'error':'JSON required'},415)
    n=int(self.headers.get('Content-Length','0')); assert 0<n<15*1024*1024;d=json.loads(self.rfile.read(n));a=self.path.removeprefix('/api/');
    with db() as c:
-    c.execute('BEGIN IMMEDIATE');expire(c);uid=self.uid(c);cookie=None
+    c.execute('BEGIN IMMEDIATE');expire(c);uid=self.uid(c);cookie=None;mail_job=None;new_order=None
     def log(action):
      if action not in ('login','register','premiumRequest'):return
      row=c.execute('SELECT name,email FROM users WHERE id=?',(uid,)).fetchone()
@@ -346,7 +360,28 @@ class H(BaseHTTPRequestHandler):
      if not uid:return self.reply({'error':'Sign in first'},401)
      if a in ('remove','deleteChat','deleteComment','deleteUser','purge','restore','setPremium','deletePlace','verifyPlace') and uid!='owner':return self.reply({'error':'Owner access required'},403)
      k='chat' if a in ('chat','deleteChat') else 'posts';items=json.loads(c.execute('SELECT v FROM state WHERE k=?',(k,)).fetchone()[0]);u=c.execute('SELECT name FROM users WHERE id=?',(uid,)).fetchone();name='Paw Peak · Owner' if uid=='owner' else 'Paw Peak · Publisher' if uid=='publisher' else u[0]
-     if a=='collarRequest':
+     if a=='createOrder':
+      assert uid not in ('owner','publisher')
+      kind=d.get('kind');cycle=d.get('cycle');qty=d.get('qty');amount=order_price(c,uid,kind,cycle,qty)
+      orders=load(c,'orders');assert sum(o['uid']==uid and o['status']=='pending' for o in orders)<10
+      assert sum(o['uid']==uid and o['createdAt']>time.time()-3600 for o in orders)<10
+      details={}
+      if kind=='collar':
+       pet=next((x for x in profile(c,uid)['pets'] if x['id']==d.get('pet')),None);assert pet
+       colour=d.get('colour');size=d.get('size');tag=str(d.get('name','')).strip();assert colour in ('Forest green','Sand','Midnight','Rose') and size in ('S','M','L') and 0<len(tag)<=80
+       details={'petId':pet['id'],'colour':colour,'size':size,'tag':tag}
+      row=c.execute('SELECT email FROM users WHERE id=?',(uid,)).fetchone();assert row
+      new_order={'id':secrets.token_hex(12),'uid':uid,'email':row[0],'kind':kind,'cycle':cycle,'qty':qty,'amountCents':amount,'status':'pending','createdAt':time.time(),'details':details}
+      orders.insert(0,new_order);put(c,'orders',orders)
+     elif a=='confirmOrder':
+      if uid!='owner':return self.reply({'error':'Owner access required'},403)
+      orders=load(c,'orders');o=next((x for x in orders if x['id']==d.get('id')),None);assert o and o['status']=='pending'
+      assert type(d.get('receivedCents')) is int and d['receivedCents']==o['amountCents']
+      reference=str(d.get('reference','')).strip();assert 3<=len(reference)<=200 and not any(x.get('reference')==reference for x in orders)
+      o.update(status='confirmed',reference=reference,confirmedAt=time.time(),customerEmail='pending',ownerEmail='pending');put(c,'orders',orders);mail_job=dict(o)
+     elif a=='cancelOrder':
+      orders=load(c,'orders');o=next((x for x in orders if x['id']==d.get('id')),None);assert o and o['status']=='pending' and (uid=='owner' or o['uid']==uid);o['status']='cancelled';put(c,'orders',orders)
+     elif a=='collarRequest':
       assert uid not in ('owner','publisher')
       pet=next((x for x in profile(c,uid)['pets'] if x['id']==d.get('pet')),None);assert pet
       colour=d.get('colour');size=d.get('size');assert colour in ('Forest green','Sand','Midnight','Rose') and size in ('S','M','L')
@@ -540,7 +575,16 @@ class H(BaseHTTPRequestHandler):
       return self.reply({'error':'Premium access is granted by the owner.'},403)
      else:return self.reply({'error':'Unknown action'},404)
      c.execute('UPDATE state SET v=? WHERE k=?',(json.dumps(items),k));log(a)
-    result=self.state(c,uid);c.commit();self.reply(result,cookie=cookie)
+    result=self.state(c,uid);c.commit()
+    if new_order:result['newOrder']=new_order
+    if mail_job:
+     o=mail_job;body=f"Payment manually confirmed by Paw Peak. Order {o['id']} / {o['kind']} / {o['cycle']} / quantity {o['qty']} / EUR {o['amountCents']/100:.2f}. Membership or extra slots are assigned separately by the owner."
+     customer=send_order_email(o['email'],'Paw Peak payment confirmation',body)
+     admin=send_order_email('ant.katsouros@gmail.com','Paw Peak confirmed purchase',body+' Customer: '+o['email'])
+     with db() as c2:
+      orders=load(c2,'orders');entry=next(x for x in orders if x['id']==o['id']);entry.update(customerEmail='accepted' if customer else 'failed',ownerEmail='accepted' if admin else 'failed');put(c2,'orders',orders)
+      result['orders']=orders
+    self.reply(result,cookie=cookie)
   except psycopg.Error as exc:
    print('API database error:',a if 'a' in locals() else 'unknown',type(exc).__name__,getattr(exc,'sqlstate',None),flush=True);self.reply({'error':'Database unavailable. Please try again later.'},503)
   except (ValueError,TypeError,AssertionError,KeyError):self.reply({'error':'Invalid input. Check your details.'},400)
