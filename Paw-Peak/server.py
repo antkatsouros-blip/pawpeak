@@ -5,6 +5,7 @@ from http.cookies import SimpleCookie
 from datetime import datetime, timedelta
 import threading
 import html, io, smtplib, ssl
+from urllib.request import Request, urlopen
 from email.message import EmailMessage
 from urllib.parse import urlsplit
 PUBLIC_ORIGIN=os.environ.get("PAW_PUBLIC_ORIGIN","https://pawpeak.onrender.com").rstrip("/")
@@ -64,7 +65,7 @@ def save_photo(c, value):
  if not valid[kind]: raise ValueError('Invalid image format')
  ident=secrets.token_hex(16); c.execute('INSERT INTO photos VALUES(?,?,?)',(ident,'image/'+kind,raw)); return '/media/'+ident
 def email_ready():
- return bool(os.getenv('PAW_SMTP_HOST') and os.getenv('PAW_SMTP_FROM'))
+ return bool(os.getenv('PAW_BREVO_API_KEY') and os.getenv('PAW_EMAIL_FROM'))
 def send_account_email(c,uid,purpose):
  if not email_ready():return False
  row=c.execute('SELECT email FROM users WHERE id=?',(uid,)).fetchone()
@@ -74,15 +75,15 @@ def send_account_email(c,uid,purpose):
  if c.execute('SELECT 1 FROM email_tokens WHERE uid=? AND purpose=? AND expiry>?',(uid,purpose,int(time.time())+3300)).fetchone():return True
  c.execute('DELETE FROM email_tokens WHERE uid=? AND purpose=?',(uid,purpose))
  c.execute('INSERT INTO email_tokens VALUES(?,?,?,?)',(digest,uid,purpose,int(time.time())+3600))
- msg=EmailMessage();msg['From']=os.environ['PAW_SMTP_FROM'];msg['To']=row[0];msg['Subject']='Paw Peak account '+('verification' if purpose=='verify' else 'password reset')
- msg.set_content('Open this link within one hour: '+PUBLIC_ORIGIN+'/#'+purpose+'='+token+'\nIgnore this message if you did not request it.')
+ subject='Paw Peak account '+('verification' if purpose=='verify' else 'password reset')
+ body='Open this link within one hour: '+PUBLIC_ORIGIN+'/#'+purpose+'='+token+'\nIgnore this message if you did not request it.'
+ payload={'sender':{'name':'Paw Peak','email':os.environ['PAW_EMAIL_FROM']},'to':[{'email':row[0]}],'subject':subject,'textContent':body}
  try:
-  with smtplib.SMTP(os.environ['PAW_SMTP_HOST'],int(os.getenv('PAW_SMTP_PORT','587')),timeout=10) as smtp:
-   smtp.starttls(context=ssl.create_default_context())
-   if os.getenv('PAW_SMTP_USER'):smtp.login(os.environ['PAW_SMTP_USER'],os.environ['PAW_SMTP_PASSWORD'])
-   smtp.send_message(msg)
- except (OSError,smtplib.SMTPException,KeyError,ValueError):
-  c.execute('DELETE FROM email_tokens WHERE token=?',(digest,));return False
+  req=Request('https://api.brevo.com/v3/smtp/email',data=json.dumps(payload).encode(),headers={'api-key':os.environ['PAW_BREVO_API_KEY'],'Content-Type':'application/json','Accept':'application/json'},method='POST')
+  with urlopen(req,timeout=10) as response:
+   if response.status not in (200,201,202):raise OSError('Email rejected')
+ except (OSError,ValueError,KeyError):
+  c.execute('DELETE FROM email_tokens WHERE token=?',(digest,));print('Account email delivery failed',flush=True);return False
  return True
 def db():
  return PGConnection()
@@ -307,6 +308,12 @@ class H(BaseHTTPRequestHandler):
      c.execute('DELETE FROM sessions WHERE token=?',(hashlib.sha256(self.token().encode()).hexdigest(),));cookie=secrets.token_urlsafe(32);c.execute('INSERT INTO sessions VALUES(?,?,?)',(hashlib.sha256(cookie.encode()).hexdigest(),uid,now+604800));log(a);c.execute('DELETE FROM attempts WHERE ip=?',(key,))
     elif a in ('requestReset','requestVerify'):
      if not email_ready():return self.reply({'error':'Email service is not configured yet.'},503)
+     now=int(time.time());identity=uid if a=='requestVerify' else str(d.get('email','')).strip().lower()[:254]
+     key='mail:'+hashlib.sha256(identity.encode()).hexdigest();global_key='mail-global'
+     c.execute('DELETE FROM attempts WHERE t<?',(now-900,))
+     for limit_key,limit in ((key,3),(global_key,30)):
+      if c.execute('SELECT count(*) FROM attempts WHERE ip=? AND t>?',(limit_key,now-900)).fetchone()[0]>=limit:return self.reply({'error':'Too many requests. Please try again later.'},429)
+     c.execute('INSERT INTO attempts VALUES(?,?)',(key,now));c.execute('INSERT INTO attempts VALUES(?,?)',(global_key,now))
      if a=='requestVerify':
       if not uid or uid in ('owner','publisher'):return self.reply({'error':'Member account required'},403)
       target=uid
