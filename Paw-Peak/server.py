@@ -86,10 +86,10 @@ def send_account_email(c,uid,purpose):
   c.execute('DELETE FROM email_tokens WHERE token=?',(digest,));print('Account email delivery failed',flush=True);return False
  return True
 def order_price(c,uid,kind,cycle,qty):
- if cycle not in ('monthly','annual') or type(qty) is not int or not 1<=qty<=100:raise ValueError('Invalid order')
+ if cycle not in ('monthly','annual','once') or type(qty) is not int or not 1<=qty<=100:raise ValueError('Invalid order')
  t=tier(c,uid)
- if kind in ('care','complete') and qty==1:return (399 if kind=='care' else 799) if cycle=='monthly' else (3999 if kind=='care' else 7999)
- if kind=='extra_pet' and t in (2,3) and qty+int(profile(c,uid).get('extraPets',0))<=100:return qty*(99 if cycle=='monthly' else 1188)
+ if kind in ('care','complete') and qty==1 and cycle in ('monthly','annual'):return (399 if kind=='care' else 799) if cycle=='monthly' else (3999 if kind=='care' else 7999)
+ if kind=='extra_pet' and cycle=='once' and t in (2,3) and qty+int(profile(c,uid).get('extraPets',0))<=100:return qty*99
  if kind=='collar' and qty==1 and cycle=='monthly':return 1529 if t==2 else 1359 if t in (1,3) else 1699
  raise ValueError('Invalid purchase or membership')
 def send_order_email(address,subject,body):
